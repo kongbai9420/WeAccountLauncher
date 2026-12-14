@@ -1,0 +1,18 @@
+# Personal account config & isolated WeChat profiles (NEVER commit!)
+accounts.json
+profiles/
+
+# Compiled binaries & shortcuts (publish binaries via GitHub Releases instead)
+*.exe
+*.lnk
+*.pdb
+*.log
+
+# IDE / OS artifacts
+.vs/
+bin/
+obj/
+__pycache__/
+Thumbs.db
+desktop.ini
+.DS_Store
