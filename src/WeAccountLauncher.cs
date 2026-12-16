@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -39,6 +40,7 @@ namespace WeAccountLauncher
         public string default_data_root { get; set; }
         public string ini_path { get; set; }
         public string weixin_exe { get; set; }
+        public bool? auto_enter { get; set; }
         public List<AccountItem> accounts { get; set; }
     }
 
@@ -74,6 +76,56 @@ namespace WeAccountLauncher
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
+
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetCursorPos(int X, int Y);
+
+        [DllImport("user32.dll")]
+        public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+
+        [DllImport("user32.dll")]
+        public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        public const uint WM_KEYDOWN = 0x0100;
+        public const uint WM_KEYUP = 0x0101;
+        public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+        public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+        public const uint KEYEVENTF_KEYUP = 0x0002;
+        public const byte VK_RETURN = 0x0D;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
     }
 
     public static class CoreEngine
@@ -188,6 +240,7 @@ namespace WeAccountLauncher
             }
 
             if (cfg.accounts == null) cfg.accounts = new List<AccountItem>();
+            if (!cfg.auto_enter.HasValue) cfg.auto_enter = true;
             if (string.IsNullOrEmpty(cfg.weixin_exe) || !File.Exists(cfg.weixin_exe)) cfg.weixin_exe = DetectWeixinExe();
             if (string.IsNullOrEmpty(cfg.ini_path) || !File.Exists(cfg.ini_path)) cfg.ini_path = DetectIniPath();
             return cfg;
@@ -385,6 +438,142 @@ namespace WeAccountLauncher
             File.WriteAllBytes(iniPath, new UTF8Encoding(false).GetBytes(dataRoot));
         }
 
+        private static HashSet<int> GetWeixinPids()
+        {
+            HashSet<int> pids = new HashSet<int>();
+            try
+            {
+                Process[] procs = Process.GetProcessesByName("Weixin");
+                foreach (Process p in procs)
+                {
+                    pids.Add(p.Id);
+                    p.Dispose();
+                }
+            }
+            catch { }
+            return pids;
+        }
+
+        private static List<IntPtr> FindVisibleWindowsForPids(HashSet<int> targetPids)
+        {
+            List<IntPtr> result = new List<IntPtr>();
+            if (targetPids == null || targetPids.Count == 0) return result;
+            NativeMethods.EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                int pid;
+                NativeMethods.GetWindowThreadProcessId(hWnd, out pid);
+                if (targetPids.Contains(pid) && NativeMethods.IsWindowVisible(hWnd))
+                {
+                    NativeMethods.RECT r;
+                    if (NativeMethods.GetWindowRect(hWnd, out r))
+                    {
+                        int w = r.Right - r.Left;
+                        int h = r.Bottom - r.Top;
+                        if (w >= 200 && h >= 250)
+                        {
+                            result.Add(hWnd);
+                        }
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+            return result;
+        }
+
+        private static bool TryClickEnterButton(IntPtr hWnd)
+        {
+            try
+            {
+                AutomationElement win = AutomationElement.FromHandle(hWnd);
+                if (win == null) return false;
+
+                string[] buttonNames = new string[] { "进入微信", "Enter WeChat", "登录", "Log In" };
+                foreach (string bName in buttonNames)
+                {
+                    AutomationElement btn = win.FindFirst(
+                        TreeScope.Descendants,
+                        new AndCondition(
+                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                            new PropertyCondition(AutomationElement.NameProperty, bName)));
+                    if (btn != null)
+                    {
+                        object patObj;
+                        if (btn.TryGetCurrentPattern(InvokePattern.Pattern, out patObj))
+                        {
+                            ((InvokePattern)patObj).Invoke();
+                            return true;
+                        }
+                        Rect rect = btn.Current.BoundingRectangle;
+                        if (!rect.IsEmpty && rect.Width > 10 && rect.Height > 10)
+                        {
+                            NativeMethods.SetForegroundWindow(hWnd);
+                            Thread.Sleep(120);
+                            int cx = (int)(rect.Left + rect.Width / 2.0);
+                            int cy = (int)(rect.Top + rect.Height / 2.0);
+                            NativeMethods.SetCursorPos(cx, cy);
+                            NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+                            Thread.Sleep(40);
+                            NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static void TryAutoEnterWeChat(HashSet<int> newPids, bool wasReady, string accName, Action<string> log)
+        {
+            if (newPids == null || newPids.Count == 0) return;
+
+            DateTime deadline = DateTime.UtcNow.AddSeconds(7);
+            IntPtr loginWndCandidate = IntPtr.Zero;
+
+            while (DateTime.UtcNow < deadline)
+            {
+                List<IntPtr> wins = FindVisibleWindowsForPids(newPids);
+                foreach (IntPtr hWnd in wins)
+                {
+                    if (TryClickEnterButton(hWnd))
+                    {
+                        if (log != null) log(accName + " 已自动点击「进入微信」");
+                        return;
+                    }
+
+                    // Remember compact login-sized window for keyboard Enter fallback if UIA tree is collapsed
+                    NativeMethods.RECT r;
+                    if (NativeMethods.GetWindowRect(hWnd, out r))
+                    {
+                        int w = r.Right - r.Left;
+                        int h = r.Bottom - r.Top;
+                        if (w >= 240 && w <= 460 && h >= 320 && h <= 560)
+                        {
+                            loginWndCandidate = hWnd;
+                        }
+                    }
+                }
+
+                // If login window is visible and account already had saved auth, try sending Return after 2.2s
+                if (wasReady && loginWndCandidate != IntPtr.Zero && DateTime.UtcNow > deadline.AddSeconds(-4.8))
+                {
+                    try
+                    {
+                        NativeMethods.SetForegroundWindow(loginWndCandidate);
+                        Thread.Sleep(150);
+                        NativeMethods.keybd_event(NativeMethods.VK_RETURN, 0, 0, UIntPtr.Zero);
+                        Thread.Sleep(40);
+                        NativeMethods.keybd_event(NativeMethods.VK_RETURN, 0, NativeMethods.KEYEVENTF_KEYUP, UIntPtr.Zero);
+                        if (log != null) log(accName + " 已自动触发「进入微信」");
+                        return;
+                    }
+                    catch { }
+                }
+
+                Thread.Sleep(300);
+            }
+        }
+
         public static bool LaunchAccount(AppConfig cfg, AccountItem acc, Action<string> log)
         {
             if (!File.Exists(cfg.weixin_exe))
@@ -400,12 +589,18 @@ namespace WeAccountLauncher
                 return true;
             }
 
+            bool wasReady = File.Exists(gcfg);
             EnsureProfileDirs(acc.data_root);
+
+            HashSet<int> newPids = new HashSet<int>();
+            bool launched = false;
 
             lock (LaunchLock)
             {
                 try
                 {
+                    HashSet<int> prePids = GetWeixinPids();
+
                     if (log != null) log("正在启动 " + acc.name + " ...");
                     WriteIniDataRoot(cfg.ini_path, acc.data_root);
 
@@ -413,7 +608,7 @@ namespace WeAccountLauncher
                     psi.FileName = cfg.weixin_exe;
                     psi.WorkingDirectory = Path.GetDirectoryName(cfg.weixin_exe);
                     psi.UseShellExecute = true;
-                    Process.Start(psi);
+                    Process started = Process.Start(psi);
 
                     DateTime deadline = DateTime.UtcNow.AddSeconds(10);
                     bool bound = false;
@@ -429,7 +624,7 @@ namespace WeAccountLauncher
 
                     if (bound)
                     {
-                        Thread.Sleep(1000);
+                        Thread.Sleep(800);
                         if (log != null) log(acc.name + " 启动成功");
                     }
                     else
@@ -437,7 +632,17 @@ namespace WeAccountLauncher
                         Thread.Sleep(1500);
                         if (log != null) log(acc.name + " 已拉起（首次使用需手机授权一次）");
                     }
-                    return true;
+
+                    HashSet<int> postPids = GetWeixinPids();
+                    foreach (int p in postPids)
+                    {
+                        if (!prePids.Contains(p)) newPids.Add(p);
+                    }
+                    if (started != null)
+                    {
+                        try { newPids.Add(started.Id); } catch { }
+                    }
+                    launched = true;
                 }
                 catch (Exception ex)
                 {
@@ -449,6 +654,12 @@ namespace WeAccountLauncher
                     try { WriteIniDataRoot(cfg.ini_path, cfg.default_data_root); } catch { }
                 }
             }
+
+            if (launched && cfg.auto_enter != false && wasReady)
+            {
+                TryAutoEnterWeChat(newPids, wasReady, acc.name, log);
+            }
+            return launched;
         }
 
         public static void LaunchAll(AppConfig cfg, Action<string> log)
@@ -889,12 +1100,38 @@ namespace WeAccountLauncher
             footerBtns.Children.Add(shortcutBtn);
 
             Button refreshBtn = CreateStyledButton("刷新", SubtleBg, SubtleHover, TextSecondary, 32, 16, 12, false, CardBorder);
+            refreshBtn.Margin = new Thickness(0, 0, 8, 0);
             refreshBtn.Click += delegate
             {
                 RefreshAccountCards();
                 SetStatus("已刷新状态");
             };
             footerBtns.Children.Add(refreshBtn);
+
+            CheckBox autoEnterCb = new CheckBox
+            {
+                Content = "自动点击「进入微信」",
+                IsChecked = (_config.auto_enter != false),
+                VerticalAlignment = VerticalAlignment.Center,
+                FontSize = 12,
+                Foreground = TextSecondary,
+                Cursor = Cursors.Hand,
+                Margin = new Thickness(4, 0, 0, 0),
+                ToolTip = "启动已授权账号后，自动点击登录页的「进入微信」按钮"
+            };
+            autoEnterCb.Checked += delegate
+            {
+                _config.auto_enter = true;
+                CoreEngine.SaveConfig(_config);
+                SetStatus("已开启自动点击「进入微信」");
+            };
+            autoEnterCb.Unchecked += delegate
+            {
+                _config.auto_enter = false;
+                CoreEngine.SaveConfig(_config);
+                SetStatus("已关闭自动点击「进入微信」");
+            };
+            footerBtns.Children.Add(autoEnterCb);
 
             DockPanel.SetDock(footerBtns, Dock.Left);
             footer.Children.Add(footerBtns);

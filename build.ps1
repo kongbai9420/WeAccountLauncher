@@ -29,6 +29,8 @@ Write-Host "Building $OutputName ..." -ForegroundColor Cyan
     /r:"$wpf\PresentationFramework.dll" `
     /r:"$wpf\PresentationCore.dll" `
     /r:"$wpf\WindowsBase.dll" `
+    /r:"$wpf\UIAutomationClient.dll" `
+    /r:"$wpf\UIAutomationTypes.dll" `
     /r:"System.Xaml.dll" `
     /r:"System.Drawing.dll" `
     /r:"System.Windows.Forms.dll" `
